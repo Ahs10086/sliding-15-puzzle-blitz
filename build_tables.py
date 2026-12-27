@@ -1,4 +1,4 @@
-"""Build table.txt offline (not run by the entry; takes minutes).
+"""Rebuild the tables embedded in main.py (offline; takes minutes).
 
 For each of the twelve groups in main.PARTITIONS, run a 0-1 BFS over
 the abstract state (positions of the group's five tiles plus the
@@ -9,11 +9,15 @@ blank's starting cell gives a table indexed only by the five tile
 positions; storing half its excess over the group's Manhattan sum
 (the excess is always even) as one byte per placement, in placement
 code order, then LZMA-compressing and base64-encoding all twelve
-tables gives table.txt.
+tables gives the TABLE_DATA block in main.py, which this script
+rewrites in place between its BEGIN/END EMBEDDED TABLES markers.
+The entry itself never runs this script and ships no data file.
 """
 
 import base64
 import lzma
+import os
+import re
 from collections import deque
 
 NEIGHBOURS = (
@@ -81,10 +85,9 @@ def group_table(group):
     return bytes(table)
 
 
-def main():
-    raw = b"".join(
-        group_table(group) for groups in PARTITIONS for group in groups
-    )
+def encode_tables(raw):
+    """LZMA-compress the concatenated tables and base64-encode them,
+    wrapped as the TABLE_DATA literal main.py carries."""
     filters = [{
         "id": lzma.FILTER_LZMA1, "dict_size": 1 << 18, "lc": 3, "lp": 0,
         "pb": 2, "mode": lzma.MODE_NORMAL, "nice_len": 273,
@@ -93,9 +96,30 @@ def main():
     compressed = lzma.compress(raw, format=lzma.FORMAT_ALONE,
                                filters=filters)
     encoded = base64.b64encode(compressed).decode()
-    with open("table.txt", "w", encoding="utf-8", newline="\n") as fh:
-        for i in range(0, len(encoded), 100):
-            fh.write(encoded[i:i + 100] + "\n")
+    lines = [encoded[i:i + 2048] for i in range(0, len(encoded), 2048)]
+    return "TABLE_DATA = (\n" + "\n".join(
+        f'    "{line}"' for line in lines) + "\n)"
+
+
+def main():
+    raw = b"".join(
+        group_table(group) for groups in PARTITIONS for group in groups
+    )
+    block = encode_tables(raw)
+    main_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "main.py")
+    with open(main_path, "r", encoding="utf-8") as fh:
+        source = fh.read()
+    pattern = (r"(# BEGIN EMBEDDED TABLES\n)TABLE_DATA = \(\n"
+               r"(?:.*\n)*?\)(\n# END EMBEDDED TABLES)")
+    source, count = re.subn(
+        pattern, lambda m: m.group(1) + block + m.group(2), source,
+        count=1)
+    if count != 1:
+        raise SystemExit("embedded-table markers not found in main.py")
+    with open(main_path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(source)
+    print(f"rewrote TABLE_DATA in main.py ({len(block)} chars)")
 
 
 if __name__ == "__main__":
